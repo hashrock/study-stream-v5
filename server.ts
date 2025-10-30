@@ -1,5 +1,7 @@
-import { createServer } from 'http';
-import { URL } from 'url';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { stream } from 'hono/streaming';
+import { serve } from '@hono/node-server';
 import { generateText } from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { z } from 'zod';
@@ -8,6 +10,10 @@ import { config } from 'dotenv';
 // 環境変数を読み込み
 config();
 
+const app = new Hono();
+
+// CORS設定
+app.use('/api/*', cors());
 
 // 分析結果のスキーマ定義
 const analysisSchema = z.object({
@@ -46,8 +52,8 @@ function extractTextFromHTML(html: string): string {
     .trim();
 }
 
-async function analyzeContent(content: string, progressCallback: (step: string) => void) {
-  progressCallback('analyze');
+async function analyzeContent(content: string, progressCallback: (step: string) => Promise<void>) {
+  await progressCallback('analyze');
 
   const { text } = await generateText({
     model: openai('gpt-4o-2024-08-06'),
@@ -89,105 +95,84 @@ ${content.substring(0, 3000)}...
   }
 }
 
-const server = createServer(async (req, res) => {
-  // CORS設定
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+// POST /api/analyze ルート
+app.post('/api/analyze', async (c) => {
+  try {
+    const { url } = await c.req.json();
 
-  if (req.method === 'OPTIONS') {
-    res.end();
-    return;
-  }
+    if (!url) {
+      return c.json({ error: 'URL is required' }, 400);
+    }
 
-  if (req.method === 'POST' && req.url === '/api/analyze') {
-    try {
-      let body = '';
-      req.on('data', chunk => {
-        body += chunk.toString();
-      });
+    return stream(c, async (stream) => {
+      let currentStepIndex = 0;
 
-      req.on('end', async () => {
-        const { url } = JSON.parse(body);
+      // 進捗送信関数
+      const sendProgress = async (stepId: string, data?: any) => {
+        const step = analysisSteps.find(s => s.id === stepId);
+        const progressData = {
+          type: 'progress',
+          step: stepId,
+          stepName: step?.name,
+          description: step?.description,
+          currentStep: currentStepIndex + 1,
+          totalSteps: analysisSteps.length - 1,
+          data
+        };
+        await stream.writeln(`data: ${JSON.stringify(progressData)}`);
+        currentStepIndex++;
+      };
 
-        if (!url) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'URL is required' }));
-          return;
-        }
+      try {
+        // ステップ1: コンテンツ取得
+        await sendProgress('fetch');
+        await new Promise(resolve => setTimeout(resolve, 1000)); // デモ用の遅延
+        const htmlContent = await fetchContent(url);
 
-        // ストリーミングレスポンス設定
-        res.writeHead(200, {
-          'Content-Type': 'text/plain; charset=utf-8',
-          'Transfer-Encoding': 'chunked',
+        // ステップ2: テキスト抽出
+        await sendProgress('extract');
+        await new Promise(resolve => setTimeout(resolve, 800));
+        const textContent = extractTextFromHTML(htmlContent);
+
+        // ステップ3-4: AI分析と要約
+        const analysis = await analyzeContent(textContent, async (step) => {
+          await sendProgress(step);
         });
 
-        try {
-          let currentStepIndex = 0;
+        // 最終結果送信
+        await sendProgress('complete');
+        const finalResult = {
+          type: 'result',
+          data: analysis
+        };
+        await stream.writeln(`data: ${JSON.stringify(finalResult)}`);
 
-          // 進捗送信関数
-          const sendProgress = (stepId: string, data?: any) => {
-            const step = analysisSteps.find(s => s.id === stepId);
-            const progressData = {
-              type: 'progress',
-              step: stepId,
-              stepName: step?.name,
-              description: step?.description,
-              currentStep: currentStepIndex + 1,
-              totalSteps: analysisSteps.length - 1,
-              data
-            };
-            res.write(`data: ${JSON.stringify(progressData)}\n\n`);
-            currentStepIndex++;
-          };
+      } catch (error) {
+        const errorData = {
+          type: 'error',
+          message: error instanceof Error ? error.message : 'Unknown error'
+        };
+        await stream.writeln(`data: ${JSON.stringify(errorData)}`);
+      }
+    });
 
-          // ステップ1: コンテンツ取得
-          sendProgress('fetch');
-          await new Promise(resolve => setTimeout(resolve, 1000)); // デモ用の遅延
-          const htmlContent = await fetchContent(url);
-
-          // ステップ2: テキスト抽出
-          sendProgress('extract');
-          await new Promise(resolve => setTimeout(resolve, 800));
-          const textContent = extractTextFromHTML(htmlContent);
-
-          // ステップ3-4: AI分析と要約
-          const analysis = await analyzeContent(textContent, (step) => {
-            sendProgress(step);
-          });
-
-          // 最終結果送信
-          sendProgress('complete');
-          const finalResult = {
-            type: 'result',
-            data: analysis
-          };
-          res.write(`data: ${JSON.stringify(finalResult)}\n\n`);
-          res.end();
-
-        } catch (error) {
-          const errorData = {
-            type: 'error',
-            message: error instanceof Error ? error.message : 'Unknown error'
-          };
-          res.write(`data: ${JSON.stringify(errorData)}\n\n`);
-          res.end();
-        }
-      });
-
-    } catch (error) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        error: error instanceof Error ? error.message : 'Unknown error'
-      }));
-    }
-  } else {
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
+  } catch (error) {
+    return c.json({
+      error: error instanceof Error ? error.message : 'Unknown error'
+    }, 500);
   }
+});
+
+// 404ハンドラー
+app.notFound((c) => {
+  return c.json({ error: 'Not found' }, 404);
 });
 
 const PORT = 3001;
-server.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
+
+serve({
+  fetch: app.fetch,
+  port: PORT,
 });
+
+console.log(`Server running on http://localhost:${PORT}`);
