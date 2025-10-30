@@ -189,6 +189,7 @@ app.post('/api/analyze', async (c) => {
           });
 
         } catch (error) {
+          console.error('Analysis stream execution failed:', error);
           // エラー状態を送信
           writer.write({
             type: 'data-analysis-progress',
@@ -238,6 +239,7 @@ app.post('/api/analyze', async (c) => {
     });
 
   } catch (error) {
+    console.error('POST /api/analyze failed:', error);
     return c.json({
       error: error instanceof Error ? error.message : 'Unknown error'
     }, 500);
@@ -249,7 +251,7 @@ app.notFound((c) => {
   return c.json({ error: 'Not found' }, 404);
 });
 
-const PORT = 3001;
+const PORT = Number(process.env.PORT ?? 3001);
 
 serve({
   fetch: app.fetch,
