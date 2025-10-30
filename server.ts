@@ -208,32 +208,32 @@ app.post('/api/analyze', async (c) => {
       },
     });
 
-    // Honoでストリーミングレスポンスを作成
-    return c.stream((honoStream) => {
-      (async () => {
+    const textEncoder = new TextEncoder();
+    const sseStream = new ReadableStream({
+      start: async (controller) => {
         const reader = stream.getReader();
-
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-
-            await honoStream.write(`data: ${JSON.stringify(value)}\n\n`);
+            controller.enqueue(textEncoder.encode(`data: ${JSON.stringify(value)}\n\n`));
           }
         } catch (error) {
-          await honoStream.write(`data: ${JSON.stringify({
+          controller.enqueue(textEncoder.encode(`data: ${JSON.stringify({
             type: 'error',
             message: error instanceof Error ? error.message : 'Unknown error'
-          })}\n\n`);
+          })}\n\n`));
         } finally {
           reader.releaseLock();
-          honoStream.close();
+          controller.close();
         }
-      })();
-    }, {
+      },
+    });
+
+    return c.newResponse(sseStream, {
       headers: {
         'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-transform',
         'Connection': 'keep-alive',
       },
     });
