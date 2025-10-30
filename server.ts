@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { serve } from '@hono/node-server';
-import { createUIMessageStream, generateText, type UIMessage } from 'ai';
+import { generateText } from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { z } from 'zod';
 import { config } from 'dotenv';
@@ -14,28 +14,24 @@ const app = new Hono();
 // CORS設定
 app.use('/api/*', cors());
 
-// 正しいAI SDK 5のUIMessage型定義
-export type AnalysisUIMessage = UIMessage<
-  never,
-  {
-    'analysis-progress': {
-      step: string;
-      stepName: string;
-      description: string;
-      currentStep: number;
-      totalSteps: number;
-      status: 'loading' | 'completed' | 'error';
-    };
-    'analysis-result': {
-      title: string;
-      summary: string;
-      mainTopics: string[];
-      sentiment: 'positive' | 'negative' | 'neutral';
-      keywords: string[];
-      readingTime: number;
-    };
-  }
->;
+// 進捗とレスポンスの型定義
+type AnalysisProgress = {
+  step: string;
+  stepName: string;
+  description: string;
+  currentStep: number;
+  totalSteps: number;
+  status: 'loading' | 'completed' | 'error';
+};
+
+type AnalysisResult = {
+  title: string;
+  summary: string;
+  mainTopics: string[];
+  sentiment: 'positive' | 'negative' | 'neutral';
+  keywords: string[];
+  readingTime: number;
+};
 
 // 分析結果のスキーマ定義
 const analysisSchema = z.object({
@@ -124,13 +120,14 @@ app.post('/api/analyze', async (c) => {
       return c.json({ error: 'URL is required' }, 400);
     }
 
-    const stream = createUIMessageStream<AnalysisUIMessage>({
-      execute: async ({ writer }) => {
+    const textEncoder = new TextEncoder();
+    const sseStream = new ReadableStream({
+      start: async (controller) => {
         try {
           let currentStepIndex = 0;
           const totalProgressSteps = analysisSteps.filter(step => step.id !== 'complete').length;
 
-          // Data Parts進捗送信関数
+          // 進捗送信関数
           const sendProgress = (stepId: string, status: 'loading' | 'completed' | 'error' = 'loading') => {
             const step = analysisSteps.find(s => s.id === stepId);
             if (!step) return;
@@ -138,19 +135,19 @@ app.post('/api/analyze', async (c) => {
             const isCompletionStep = step.id === 'complete';
             const stepNumber = isCompletionStep ? totalProgressSteps : Math.min(currentStepIndex + 1, totalProgressSteps);
 
-            writer.write({
-              type: 'data-analysis-progress',
-              id: 'analysis-progress',
-              data: {
-                step: stepId,
-                stepName: step.name,
-                description: step.description,
-                currentStep: stepNumber,
-                totalSteps: totalProgressSteps,
-                status
-              },
-              transient: true, // 履歴に残さない
-            });
+            const progressData: AnalysisProgress = {
+              step: stepId,
+              stepName: step.name,
+              description: step.description,
+              currentStep: stepNumber,
+              totalSteps: totalProgressSteps,
+              status
+            };
+
+            controller.enqueue(textEncoder.encode(`data: ${JSON.stringify({
+              type: 'progress',
+              data: progressData
+            })}\n\n`));
 
             if (isCompletionStep) {
               if (status === 'completed') {
@@ -159,6 +156,14 @@ app.post('/api/analyze', async (c) => {
             } else if (status === 'loading') {
               currentStepIndex = stepNumber;
             }
+          };
+
+          // 結果送信関数
+          const sendResult = (result: AnalysisResult) => {
+            controller.enqueue(textEncoder.encode(`data: ${JSON.stringify({
+              type: 'result',
+              data: result
+            })}\n\n`));
           };
 
           // ステップ1: コンテンツ取得
@@ -181,50 +186,27 @@ app.post('/api/analyze', async (c) => {
           // ステップ5: 完了
           sendProgress('complete', 'completed');
 
-          // 最終結果を永続化
-          writer.write({
-            type: 'data-analysis-result',
-            id: 'analysis-result',
-            data: analysis,
-          });
+          // 最終結果を送信
+          sendResult(analysis);
 
         } catch (error) {
           console.error('Analysis stream execution failed:', error);
-          // エラー状態を送信
-          writer.write({
-            type: 'data-analysis-progress',
-            id: 'analysis-progress',
-            data: {
-              step: 'error',
-              stepName: 'エラー',
-              description: error instanceof Error ? error.message : 'Unknown error',
-              currentStep: currentStepIndex,
-              totalSteps: totalProgressSteps,
-              status: 'error'
-            },
-            transient: true,
-          });
-        }
-      },
-    });
 
-    const textEncoder = new TextEncoder();
-    const sseStream = new ReadableStream({
-      start: async (controller) => {
-        const reader = stream.getReader();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            controller.enqueue(textEncoder.encode(`data: ${JSON.stringify(value)}\n\n`));
-          }
-        } catch (error) {
+          // エラー状態を送信
+          const errorProgress: AnalysisProgress = {
+            step: 'error',
+            stepName: 'エラー',
+            description: error instanceof Error ? error.message : 'Unknown error',
+            currentStep: 0,
+            totalSteps: analysisSteps.filter(step => step.id !== 'complete').length,
+            status: 'error'
+          };
+
           controller.enqueue(textEncoder.encode(`data: ${JSON.stringify({
             type: 'error',
-            message: error instanceof Error ? error.message : 'Unknown error'
+            data: errorProgress
           })}\n\n`));
         } finally {
-          reader.releaseLock();
           controller.close();
         }
       },

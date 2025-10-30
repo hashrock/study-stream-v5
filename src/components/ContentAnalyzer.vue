@@ -133,7 +133,7 @@ interface AnalysisResult {
   readingTime: number
 }
 
-const url = ref('')
+const url = ref('https://example.com/')
 const isAnalyzing = ref(false)
 const progress = ref<AnalysisStep[]>([])
 const currentStep = ref<AnalysisStep | null>(null)
@@ -208,8 +208,8 @@ const startAnalysis = async () => {
           try {
             const data = JSON.parse(line.slice(6))
 
-            // Data Parts形式に対応
-            if (data.type === 'data-analysis-progress') {
+            // 新しいストリーミング形式に対応
+            if (data.type === 'progress') {
               const progressData = {
                 type: 'progress',
                 step: data.data.step,
@@ -225,19 +225,11 @@ const startAnalysis = async () => {
                 error.value = data.data.description
                 isAnalyzing.value = false
               }
-            } else if (data.type === 'data-analysis-result') {
-              analysisResult.value = data.data
-              isAnalyzing.value = false
-            }
-            // 従来形式の後方互換性も維持
-            else if (data.type === 'progress') {
-              progress.value.push(data)
-              currentStep.value = data
             } else if (data.type === 'result') {
               analysisResult.value = data.data
               isAnalyzing.value = false
             } else if (data.type === 'error') {
-              error.value = data.message
+              error.value = data.data.description
               isAnalyzing.value = false
             }
           } catch (e) {
