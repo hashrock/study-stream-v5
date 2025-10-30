@@ -1,8 +1,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { stream } from 'hono/streaming';
 import { serve } from '@hono/node-server';
-import { generateText } from 'ai';
+import { createUIMessageStream, generateText, type UIMessage } from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { z } from 'zod';
 import { config } from 'dotenv';
@@ -14,6 +13,29 @@ const app = new Hono();
 
 // CORS設定
 app.use('/api/*', cors());
+
+// 正しいAI SDK 5のUIMessage型定義
+export type AnalysisUIMessage = UIMessage<
+  never,
+  {
+    'analysis-progress': {
+      step: string;
+      stepName: string;
+      description: string;
+      currentStep: number;
+      totalSteps: number;
+      status: 'loading' | 'completed' | 'error';
+    };
+    'analysis-result': {
+      title: string;
+      summary: string;
+      mainTopics: string[];
+      sentiment: 'positive' | 'negative' | 'neutral';
+      keywords: string[];
+      readingTime: number;
+    };
+  }
+>;
 
 // 分析結果のスキーマ定義
 const analysisSchema = z.object({
@@ -52,9 +74,7 @@ function extractTextFromHTML(html: string): string {
     .trim();
 }
 
-async function analyzeContent(content: string, progressCallback: (step: string) => Promise<void>) {
-  await progressCallback('analyze');
-
+async function analyzeContent(content: string): Promise<any> {
   const { text } = await generateText({
     model: openai('gpt-4o-2024-08-06'),
     prompt: `以下のWebコンテンツを分析してください：
@@ -104,56 +124,117 @@ app.post('/api/analyze', async (c) => {
       return c.json({ error: 'URL is required' }, 400);
     }
 
-    return stream(c, async (stream) => {
-      let currentStepIndex = 0;
+    const stream = createUIMessageStream<AnalysisUIMessage>({
+      execute: async ({ writer }) => {
+        try {
+          let currentStepIndex = 0;
+          const totalProgressSteps = analysisSteps.filter(step => step.id !== 'complete').length;
 
-      // 進捗送信関数
-      const sendProgress = async (stepId: string, data?: any) => {
-        const step = analysisSteps.find(s => s.id === stepId);
-        const progressData = {
-          type: 'progress',
-          step: stepId,
-          stepName: step?.name,
-          description: step?.description,
-          currentStep: currentStepIndex + 1,
-          totalSteps: analysisSteps.length - 1,
-          data
-        };
-        await stream.writeln(`data: ${JSON.stringify(progressData)}`);
-        currentStepIndex++;
-      };
+          // Data Parts進捗送信関数
+          const sendProgress = (stepId: string, status: 'loading' | 'completed' | 'error' = 'loading') => {
+            const step = analysisSteps.find(s => s.id === stepId);
+            if (!step) return;
 
-      try {
-        // ステップ1: コンテンツ取得
-        await sendProgress('fetch');
-        await new Promise(resolve => setTimeout(resolve, 1000)); // デモ用の遅延
-        const htmlContent = await fetchContent(url);
+            const isCompletionStep = step.id === 'complete';
+            const stepNumber = isCompletionStep ? totalProgressSteps : Math.min(currentStepIndex + 1, totalProgressSteps);
 
-        // ステップ2: テキスト抽出
-        await sendProgress('extract');
-        await new Promise(resolve => setTimeout(resolve, 800));
-        const textContent = extractTextFromHTML(htmlContent);
+            writer.write({
+              type: 'data-analysis-progress',
+              id: 'analysis-progress',
+              data: {
+                step: stepId,
+                stepName: step.name,
+                description: step.description,
+                currentStep: stepNumber,
+                totalSteps: totalProgressSteps,
+                status
+              },
+              transient: true, // 履歴に残さない
+            });
 
-        // ステップ3-4: AI分析と要約
-        const analysis = await analyzeContent(textContent, async (step) => {
-          await sendProgress(step);
-        });
+            if (isCompletionStep) {
+              if (status === 'completed') {
+                currentStepIndex = totalProgressSteps;
+              }
+            } else if (status === 'loading') {
+              currentStepIndex = stepNumber;
+            }
+          };
 
-        // 最終結果送信
-        await sendProgress('complete');
-        const finalResult = {
-          type: 'result',
-          data: analysis
-        };
-        await stream.writeln(`data: ${JSON.stringify(finalResult)}`);
+          // ステップ1: コンテンツ取得
+          sendProgress('fetch');
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          const htmlContent = await fetchContent(url);
 
-      } catch (error) {
-        const errorData = {
-          type: 'error',
-          message: error instanceof Error ? error.message : 'Unknown error'
-        };
-        await stream.writeln(`data: ${JSON.stringify(errorData)}`);
-      }
+          // ステップ2: テキスト抽出
+          sendProgress('extract');
+          await new Promise(resolve => setTimeout(resolve, 800));
+          const textContent = extractTextFromHTML(htmlContent);
+
+          // ステップ3: AI分析
+          sendProgress('analyze');
+          const analysis = await analyzeContent(textContent);
+
+          // ステップ4: 要約生成
+          sendProgress('summarize');
+
+          // ステップ5: 完了
+          sendProgress('complete', 'completed');
+
+          // 最終結果を永続化
+          writer.write({
+            type: 'data-analysis-result',
+            id: 'analysis-result',
+            data: analysis,
+          });
+
+        } catch (error) {
+          // エラー状態を送信
+          writer.write({
+            type: 'data-analysis-progress',
+            id: 'analysis-progress',
+            data: {
+              step: 'error',
+              stepName: 'エラー',
+              description: error instanceof Error ? error.message : 'Unknown error',
+              currentStep: currentStepIndex,
+              totalSteps: totalProgressSteps,
+              status: 'error'
+            },
+            transient: true,
+          });
+        }
+      },
+    });
+
+    // Honoでストリーミングレスポンスを作成
+    return c.stream((honoStream) => {
+      (async () => {
+        const reader = stream.getReader();
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            await honoStream.write(`data: ${JSON.stringify(value)}\n\n`);
+          }
+        } catch (error) {
+          await honoStream.write(`data: ${JSON.stringify({
+            type: 'error',
+            message: error instanceof Error ? error.message : 'Unknown error'
+          })}\n\n`);
+        } finally {
+          reader.releaseLock();
+          honoStream.close();
+        }
+      })();
+    }, {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+      },
     });
 
   } catch (error) {

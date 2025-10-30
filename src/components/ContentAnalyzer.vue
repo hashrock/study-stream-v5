@@ -208,7 +208,29 @@ const startAnalysis = async () => {
           try {
             const data = JSON.parse(line.slice(6))
 
-            if (data.type === 'progress') {
+            // Data Parts形式に対応
+            if (data.type === 'data-analysis-progress') {
+              const progressData = {
+                type: 'progress',
+                step: data.data.step,
+                stepName: data.data.stepName,
+                description: data.data.description,
+                currentStep: data.data.currentStep,
+                totalSteps: data.data.totalSteps
+              }
+              progress.value.push(progressData)
+              currentStep.value = progressData
+
+              if (data.data.status === 'error') {
+                error.value = data.data.description
+                isAnalyzing.value = false
+              }
+            } else if (data.type === 'data-analysis-result') {
+              analysisResult.value = data.data
+              isAnalyzing.value = false
+            }
+            // 従来形式の後方互換性も維持
+            else if (data.type === 'progress') {
               progress.value.push(data)
               currentStep.value = data
             } else if (data.type === 'result') {
@@ -219,7 +241,7 @@ const startAnalysis = async () => {
               isAnalyzing.value = false
             }
           } catch (e) {
-            console.error('Failed to parse SSE data:', e)
+            console.error('Failed to parse SSE data:', e, 'Line:', line)
           }
         }
       }
